@@ -38,7 +38,7 @@ import re
 import sys
 
 from mcp.server.fastmcp import FastMCP
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .client import IcaClient, IcaError, category_name, resolve_category
 
@@ -117,9 +117,16 @@ def view_shopping_list(list_name: str | None = None) -> dict:
 
 
 class Item(BaseModel):
-    """En vara med egen kategori."""
+    """En vara med egen kategori och valfri mängd/enhet."""
     name: str
     category: str | None = None
+    quantity: float | None = Field(default=None, gt=0)
+    unit: str | None = None
+
+
+def _amount(row: dict) -> str:
+    qty = f"{row['quantity']:g}" if row.get("quantity") is not None else ""
+    return " ".join(x for x in (qty, row.get("unit") or "") if x)
 
 
 @mcp.tool()
@@ -132,7 +139,11 @@ def add_items(items: list[str | Item], list_name: str | None = None,
     'Frukt & Grönt', 'Städ & disk', 'Djur'). Utelämnad väljer ICA kategori
     utifrån varans namn, vilket räcker för vanliga matvaror. `category` gäller
     alla varor i anropet; en vara kan också ges som {"name": ..., "category": ...}
-    med egen kategori, så att en blandad korg går i ett anrop."""
+    med egen kategori, så att en blandad korg går i ett anrop.
+
+    Mängd och enhet kan ges i egna fält, t.ex. {"name": "gul lök",
+    "quantity": 5, "unit": "st"}. Då hamnar de i appens Mängd/Enhet i stället
+    för i varans namn, och appen kan räkna med dem."""
     if not items:
         return "Inga varor angivna."
     rows = []
@@ -140,10 +151,19 @@ def add_items(items: list[str | Item], list_name: str | None = None,
         name, cat = (it, category) if isinstance(it, str) else (it.name, it.category or category)
         cat = (cat or "").strip()
         # Slå upp före nätanropen: en okänd kategori ska inte lämna halva korgen på listan.
-        rows.append({"name": name, "category": resolve_category(cat).name if cat else None})
+        row = {"name": name, "category": resolve_category(cat).name if cat else None}
+        if not isinstance(it, str):
+            if it.quantity is not None:
+                row["quantity"] = it.quantity
+            if (it.unit or "").strip():
+                row["unit"] = it.unit.strip()
+        rows.append(row)
     L = client().resolve_list(list_name)
     client().add_rows(L["offlineId"], rows)
-    shown = [f"{r['name']} ({r['category']})" if r["category"] else r["name"] for r in rows]
+    shown = []
+    for r in rows:
+        label = " ".join(x for x in (_amount(r), r["name"]) if x)
+        shown.append(f"{label} ({r['category']})" if r["category"] else label)
     return f"La till {len(rows)} vara/varor på '{L.get('title')}': {', '.join(shown)}"
 
 
