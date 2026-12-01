@@ -184,6 +184,33 @@ def test_add_items_unknown_category_adds_nothing(fake_client):
     assert fake_client.added is None
 
 
+# ------------------------------------------------- server: add_items mängd/enhet
+def test_add_items_passes_quantity_and_unit_as_fields(fake_client):
+    msg = server.add_items([server.Item(name="gul lök", quantity=5, unit="st",
+                                        category="Frukt & Grönt"),
+                            server.Item(name="mjölk", quantity=1.5, unit=" l ")])
+    assert fake_client.added == [
+        {"name": "gul lök", "category": "Frukt & Grönt", "quantity": 5, "unit": "st"},
+        {"name": "mjölk", "category": None, "quantity": 1.5, "unit": "l"}]
+    assert msg.endswith("5 st gul lök (Frukt & Grönt), 1.5 l mjölk")
+
+
+def test_add_items_quantity_without_unit_and_blank_unit(fake_client):
+    server.add_items([server.Item(name="citron", quantity=2, unit="  ")])
+    assert fake_client.added == [{"name": "citron", "category": None, "quantity": 2}]
+
+
+@pytest.mark.parametrize("qty", [0, -1])
+def test_item_rejects_non_positive_quantity(qty):
+    with pytest.raises(ValueError):
+        server.Item(name="x", quantity=qty)
+
+
+def test_add_rows_sends_quantity_and_unit():
+    (row,) = _capture_add_rows([{"name": "gul lök", "quantity": 5, "unit": "st"}])
+    assert (row["productName"], row["quantity"], row["unit"]) == ("gul lök", 5.0, "st")
+
+
 # ---------------------------------------------------------- server: _row_view
 def test_row_view_includes_category():
     v = server._row_view({"productName": "ost", "articleGroupId": 6, "articleGroupIdExtended": 13})
