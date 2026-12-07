@@ -413,19 +413,45 @@ class IcaClient:
         except ValueError:
             return False
 
+    def _adopt_disk_state(self) -> bool:
+        """Ta över state-filen om en annan process har sparat en annan session
+        sedan vi läste den. Flera MCP-servrar (en per Claude-session) och
+        `ica-mcp login` delar filen, och den som förnyar först roterar
+        refresh-token så att de andras kopia i minnet slutar gälla. Sant om
+        sessionen byttes."""
+        if not os.path.exists(self.state_file):
+            return False
+        disk = self._load_state()
+        if not disk.get("token") or disk["token"] == self._state.get("token"):
+            return False
+        _LOG.info("Auth-state har ändrats på disk av en annan process — tar över den.")
+        self._state = disk
+        return True
+
     def _access_token(self, force_refresh: bool = False) -> str:
         with self._lock:
             tok = self._state.get("token")
             if not force_refresh and tok and self._token_valid(tok):
                 return tok["access_token"]
+            # Före refresh: har någon annan redan sparat en ny session tar vi den,
+            # i stället för att förnya med en refresh-token som kan vara roterad.
+            # Vid force_refresh är det minnets token som just fick 401, så en
+            # annan giltig token på disk duger.
+            if self._adopt_disk_state():
+                tok = self._state["token"]
+                if self._token_valid(tok):
+                    return tok["access_token"]
             # försök refresh
             if tok and tok.get("refresh_token") and self._state.get("client"):
                 try:
                     self._refresh()
                     return self._state["token"]["access_token"]
                 except requests.HTTPError as e:
-                    _LOG.info("Refresh misslyckades (%s) — gör full inloggning.",
+                    _LOG.info("Refresh misslyckades (%s).",
                               e.response.status_code if e.response is not None else "?")
+                    # En annan process kan ha roterat token medan vi frågade.
+                    if self._adopt_disk_state() and self._token_valid(self._state["token"]):
+                        return self._state["token"]["access_token"]
             self._full_login()
             return self._state["token"]["access_token"]
 
