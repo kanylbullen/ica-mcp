@@ -129,3 +129,51 @@ def test_unreadable_state_file_is_ignored(state):
     c.session.post = lambda url, data=None, **kw: _Resp(
         body={"access_token": "fresh", "expires_in": 900})
     assert c._access_token() == "fresh"
+
+
+def test_disk_state_without_client_is_not_adopted(state):
+    c = _client(state, _token("old", "rt-old", -5))
+    state.write_text(json.dumps({"token": _token("new", "rt-new", 30)}), encoding="utf-8")
+    c.session.post = lambda url, data=None, **kw: _Resp(
+        body={"access_token": "fresh", "expires_in": 900})
+    assert c._access_token() == "fresh"
+    assert c._state["client"] == CLIENT
+
+
+def test_failed_save_keeps_newer_session_in_memory(state, monkeypatch):
+    c = _client(state, _token("old", "rt-old", -5))
+    c.session.post = lambda url, data=None, **kw: _Resp(
+        body={"access_token": "fresh", "refresh_token": "rt-fresh", "expires_in": 900})
+
+    def broken_replace(*a):
+        raise OSError("disk full")
+
+    monkeypatch.setattr("ica_mcp.client.os.replace", broken_replace)
+    assert c._access_token() == "fresh"
+    # disken har kvar den gamla sessionen; den får inte ersätta minnets nyare
+    assert not c._adopt_disk_state()
+    assert c._state["token"]["refresh_token"] == "rt-fresh"
+    assert not list(state.parent.glob("*.tmp"))
+
+
+def test_refresh_race_retries_with_rotated_refresh_token(state):
+    c = _client(state, _token("old", "rt-old", -5))
+    sent = []
+
+    def post(url, data=None, **kw):
+        sent.append(data["refresh_token"])
+        if data["refresh_token"] == "rt-old":
+            _write(state, _token("winner-expired", "rt-winner", -1))
+            return _Resp(status=400)
+        return _Resp(body={"access_token": "fresh", "expires_in": 900})
+
+    c.session.post = post
+    assert c._access_token() == "fresh"
+    assert sent == ["rt-old", "rt-winner"]
+
+
+def test_save_is_atomic_and_private(state):
+    c = _client(state, _token("old", "rt-old", 30))
+    c._save_state()
+    assert not list(state.parent.glob("*.tmp"))
+    assert json.loads(state.read_text())["token"]["access_token"] == "old"

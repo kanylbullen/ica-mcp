@@ -27,6 +27,7 @@ import random
 import re
 import shutil
 import threading
+import time
 import unicodedata
 import uuid
 from os import urandom
@@ -261,6 +262,7 @@ class IcaClient:
         if user_agent:
             self.session.headers["User-Agent"] = user_agent
         self._lock = threading.RLock()
+        self._unsaved = False  # senaste _save_state misslyckades: minnet är nyare än disken
         self._state = self._load_state()
 
     # ----------------------------------------------------------------- state
@@ -296,13 +298,31 @@ class IcaClient:
         return {}
 
     def _save_state(self) -> None:
+        # Skriv till en temporär fil och byt in den, så att en annan process som
+        # läser samtidigt (_adopt_disk_state) ser hela den gamla eller nya filen.
+        tmp = f"{self.state_file}.{os.getpid()}.tmp"
         try:
             _ensure_parent_dir(self.state_file)
-            with open(self.state_file, "w", encoding="utf-8") as f:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with open(fd, "w", encoding="utf-8") as f:
                 json.dump(self._state, f, ensure_ascii=False, indent=2)
+            for attempt in range(5):
+                try:
+                    os.replace(tmp, self.state_file)
+                    break
+                except PermissionError:  # Windows: målet hålls öppet av en läsare
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.05)
             os.chmod(self.state_file, 0o600)  # nära no-op på Windows (bara read-only-biten)
+            self._unsaved = False
         except OSError as e:
+            self._unsaved = True
             _LOG.warning("Kunde inte spara auth-state: %s", e)
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
 
     # ------------------------------------------------------------ auth-steg
     @staticmethod
@@ -419,10 +439,11 @@ class IcaClient:
         `ica-mcp login` delar filen, och den som förnyar först roterar
         refresh-token så att de andras kopia i minnet slutar gälla. Sant om
         sessionen byttes."""
-        if not os.path.exists(self.state_file):
+        if self._unsaved or not os.path.exists(self.state_file):
             return False
         disk = self._load_state()
-        if not disk.get("token") or disk["token"] == self._state.get("token"):
+        if (not disk.get("token") or not disk.get("client")
+                or disk["token"] == self._state.get("token")):
             return False
         _LOG.info("Auth-state har ändrats på disk av en annan process — tar över den.")
         self._state = disk
@@ -450,8 +471,14 @@ class IcaClient:
                     _LOG.info("Refresh misslyckades (%s).",
                               e.response.status_code if e.response is not None else "?")
                     # En annan process kan ha roterat token medan vi frågade.
-                    if self._adopt_disk_state() and self._token_valid(self._state["token"]):
-                        return self._state["token"]["access_token"]
+                    if self._adopt_disk_state():
+                        if self._token_valid(self._state["token"]):
+                            return self._state["token"]["access_token"]
+                        try:
+                            self._refresh()
+                            return self._state["token"]["access_token"]
+                        except requests.HTTPError:
+                            pass
             self._full_login()
             return self._state["token"]["access_token"]
 
